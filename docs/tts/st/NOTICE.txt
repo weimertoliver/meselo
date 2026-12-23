@@ -1,0 +1,21 @@
+Supertonic 3 · hangmodell és hangstílusok
+==========================================
+
+Szerzői jog: Copyright (c) 2026 Supertone Inc.
+Licenc: BigScience Open RAIL-M License (2022. augusztus 18.) a modellsúlyokra és a hangstílusokra;
+a Supertonic mintakódja MIT licencű.
+
+A modellfájlok változatlan súlyok. Az ONNX-modelleket a k2-fsa/sherpa-onnx projekt int8-ra kvantálta
+és csomagolta (sherpa-onnx-supertonic-3-tts-int8-2026-05-11); ezt a Mesélő darabokra vágva szolgálja ki,
+a tartalmuk nem változik.
+
+A licenc teljes szövege (a használati korlátozásokkal, Attachment A):
+  https://huggingface.co/Supertone/supertonic-3/blob/main/LICENSE
+  https://licenses.ai/s/BigScience-Open-RAIL-M-License.pdf
+
+Röviden, nem jogi tanács, a licenc szövege az irányadó: a modell szabadon használható és terjeszthető, de a
+használati korlátozások (például mások hangjának hozzájárulás nélküli megszemélyesítése, a gépi hang
+elhallgatása, jogsértő, hátrányos megkülönböztetést okozó vagy félrevezető felhasználás) minden
+továbbadáskor érvényben maradnak. A Mesélő hangja ezért az appban „gépi hangként” van jelölve.
+
+A Supertone Inc. megszűnt, a hosszabb távú támogatása nem biztos; a modell tükrei a Hugging Face-en elérhetők.
