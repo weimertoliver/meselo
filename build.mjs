@@ -5,6 +5,7 @@
 //
 // Előfeltétel: vendor/imre/hu_HU-imre-medium.dur.onnx – Imre modellje a hangonkénti hosszszorzóval
 //   (letöltés és kiegészítés: sh scripts/fetch-model.sh)
+//   vendor/st/ – a Supertonic 3 hangmodell (letöltés: sh scripts/fetch-st-model.sh)
 import { readFileSync, writeFileSync, mkdirSync, copyFileSync, rmSync, statSync, existsSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 
@@ -18,6 +19,8 @@ const stripMap = (s) => s.replace(/\n?\/\/# sourceMappingURL=\S+\s*$/, '\n');
 
 const MODEL = './vendor/imre/hu_HU-imre-medium.dur.onnx';
 if (!existsSync(at(MODEL))) throw new Error(`Hiányzik a hangmodell: ${MODEL} (futtasd: sh scripts/fetch-model.sh)`);
+const ST_DIR = './vendor/st/';
+if (!existsSync(at(ST_DIR + 'vector_estimator.int8.onnx'))) throw new Error(`Hiányzik a Supertonic hangmodell: ${ST_DIR} (futtasd: sh scripts/fetch-st-model.sh)`);
 
 // ── Beépített hang: worker, ONNX Runtime, espeak-ng, Imre hangmodellje darabokban ──
 function buildTts(dir) {
@@ -64,14 +67,56 @@ function buildTts(dir) {
   };
 }
 
+// ── Új beépített hang: Supertonic 3 (négy ONNX-modell darabokban, hangstílusok, betűtábla) ──
+function buildSt(dir) {
+  mkdirSync(at(dir + 'st/'), { recursive: true });
+  const workerSrc = read('./tts/worker-st.mjs');
+  const worker = `worker-st-${createHash('sha256').update(workerSrc).digest('hex').slice(0, 8)}.mjs`;
+  writeFileSync(at(dir + worker), workerSrc);
+  const tts = JSON.parse(read(ST_DIR + 'tts.json'));
+  writeFileSync(at(dir + 'st/config.json'), JSON.stringify({
+    sampleRate: tts.ae.sample_rate, baseChunkSize: tts.ae.base_chunk_size,
+    chunkCompress: tts.ttl.chunk_compress_factor, latentDim: tts.ttl.latent_dim,
+  }));
+  const PART = 13 * 1024 * 1024;
+  const files = [{ name: 'ortWasm', path: 'ort-wasm-simd-threaded.wasm', size: statSync(at(dir + 'ort-wasm-simd-threaded.wasm')).size }];
+  const single = (name, file) => {
+    const buf = readFileSync(at(ST_DIR + file));
+    const path = `st/${name}-${createHash('sha256').update(buf).digest('hex').slice(0, 8)}.bin`;
+    writeFileSync(at(dir + path), buf);
+    files.push({ name, path, size: buf.length });
+  };
+  single('voices', 'voice.bin');
+  single('indexer', 'unicode_indexer.bin');
+  for (const [name, file] of [['dp', 'duration_predictor'], ['enc', 'text_encoder'], ['vec', 'vector_estimator'], ['voc', 'vocoder']]) {
+    const model = readFileSync(at(`${ST_DIR}${file}.int8.onnx`));
+    const tag = createHash('sha256').update(model).digest('hex').slice(0, 8);
+    for (let o = 0, k = 1; o < model.length; o += PART, k++) {
+      const path = `st/${name}-${tag}-${k}.bin`;
+      writeFileSync(at(dir + path), model.subarray(o, Math.min(o + PART, model.length)));
+      files.push({ name, part: k, path, size: Math.min(PART, model.length - o) });
+    }
+  }
+  writeFileSync(at(dir + 'st/NOTICE.txt'), read('./tts/st-NOTICE.txt')); // a modell licenc-tájékoztatója a fájlok mellett
+  return { cache: 'meselo-st-v1', worker, config: 'st/config.json', files };
+}
+
+function buildEngines(dir) {
+  const imre = buildTts(dir);
+  return { imre, st: buildSt(dir) };
+}
+
 // ── Az oldal két része: a fej (cím, betűk, stílus) és a törzs (felület, kód) ──
-function pageParts(manifest, site) {
+function pageParts(engines, site) {
   const page = read('./src/page.html')
     .replace('/*@@CSS@@*/', () => read('./src/style.css'))
-    .replace('/*@@TTS@@*/', () => `window.MESELO_TTS = ${JSON.stringify(manifest)};${site ? '\nwindow.MESELO_SITE = true;' : ''}`)
+    .replace('/*@@TTS@@*/', () => `window.MESELO_TTS = ${JSON.stringify(engines.imre)};\nwindow.MESELO_ST = ${JSON.stringify(engines.st)};${site ? '\nwindow.MESELO_SITE = true;' : ''}`)
     .replace('/*@@HUTEXT@@*/', () => guard(read('./src/hutext.js'), 'hutext.js'))
     .replace('/*@@EPUB@@*/', () => guard(read('./src/epub.js'), 'epub.js'))
-    .replace('/*@@APP@@*/', () => guard(read('./src/app.js'), 'app.js'));
+    .replace('/*@@APP@@*/', () => guard(read('./src/app.js')
+      .replace('/*@@ENGINES@@*/', () => read('./src/engines.js'))
+      .replace('/*@@AUDIOBOOK@@*/', () => read('./src/audiobook.js'))
+      .replace('/*@@NAVTOOLS@@*/', () => read('./src/navtools.js')), 'app.js'));
   if (/�/.test(page)) throw new Error('U+FFFD karakter az oldalban');
   const [head, body] = page.split('<!--@@BODY@@-->');
   return { head: head.replace(/<meta name="claude:[^>]*>\n?/, ''), body };
@@ -99,7 +144,7 @@ ${body.trim()}
 
 // ── Helyi tesztoldal ─────────────────────────────────────────────────────
 mkdirSync(at('./dist/'), { recursive: true });
-const testManifest = buildTts('./dist/tts/');
+const testManifest = buildEngines('./dist/tts/');
 {
   const { head, body } = pageParts(testManifest, false);
   writeFileSync(at('./dist/test.html'), doc(head, body));
@@ -109,7 +154,8 @@ const testManifest = buildTts('./dist/tts/');
 const SITE = './docs/';
 rmSync(at(SITE), { recursive: true, force: true });
 mkdirSync(at(SITE + 'icons/'), { recursive: true });
-const manifest = buildTts(SITE + 'tts/');
+const engines = buildEngines(SITE + 'tts/');
+const manifest = engines.imre;
 for (const f of ['favicon.svg', 'favicon-32.png', 'icon-192.png', 'icon-512.png', 'maskable-512.png', 'apple-touch-icon.png']) {
   copyFileSync(at(`./pwa/icons/${f}`), at(`${SITE}icons/${f}`));
 }
@@ -136,7 +182,7 @@ writeFileSync(at(SITE + 'manifest.webmanifest'), JSON.stringify({
   launch_handler: { client_mode: 'focus-existing' },
 }, null, 2));
 
-const { head, body } = pageParts(manifest, true);
+const { head, body } = pageParts(engines, true);
 const html = doc(head, body, `<meta name="description" content="EPUB-könyvek felolvasása természetes magyar hangon, telefonon és számítógépen is.">
 <meta name="theme-color" content="#f1f2ec" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#11151d" media="(prefers-color-scheme: dark)">
@@ -149,7 +195,7 @@ writeFileSync(at(SITE + 'index.html'), html);
 
 // az app héja (a nagy hangfájlokat a hangmotor maga tárolja)
 const SHELL = ['./', 'manifest.webmanifest', 'icons/favicon.svg', 'icons/icon-192.png', 'icons/icon-512.png',
-  `tts/${manifest.worker}`, 'tts/ort.wasm.min.mjs', 'tts/ort-wasm-simd-threaded.mjs', 'tts/piper_phonemize.mjs', 'tts/imre/config.json'];
+  `tts/${manifest.worker}`, `tts/${engines.st.worker}`, 'tts/ort.wasm.min.mjs', 'tts/ort-wasm-simd-threaded.mjs', 'tts/piper_phonemize.mjs', 'tts/imre/config.json', 'tts/st/config.json'];
 const version = createHash('sha256')
   .update(html)
   .update(SHELL.filter((p) => p.startsWith('tts/')).map((p) => readFileSync(at(SITE + p))).join(''))
@@ -157,5 +203,5 @@ const version = createHash('sha256')
 writeFileSync(at(SITE + 'sw.js'), read('./pwa/sw.js').replace('@@VERSION@@', version).replace('@@SHELL@@', JSON.stringify(SHELL)));
 writeFileSync(at(SITE + '.nojekyll'), '');
 
-const total = manifest.files.reduce((n, f) => n + f.size, 0);
-console.log(`docs/index.html ${(html.length / 1024).toFixed(1)} KB · hang ${(total / 1048576).toFixed(1)} MB · verzió ${version}`);
+const mbOf = (m) => (m.files.reduce((n, f) => n + f.size, 0) / 1048576).toFixed(1);
+console.log(`docs/index.html ${(html.length / 1024).toFixed(1)} KB · Imre ${mbOf(engines.imre)} MB · Supertonic ${mbOf(engines.st)} MB · verzió ${version}`);

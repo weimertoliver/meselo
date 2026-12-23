@@ -625,3 +625,56 @@ kbd {
   .s.cur, dialog.sheet[open], .toast[data-kind="busy"]::before, .play.busy::after { animation: none; }
   .seek-fill, .toast { transition: none; }
 }
+
+/* ── Hangminőség-választó (négy gomb) ── */
+.seg.seg4 { grid-template-columns: repeat(4, 1fr); }
+.seg.seg4 button { font-size: .8rem; padding: 8px 2px; }
+
+/* ── Hangoskönyv (MP3) ── */
+body.audio-mode .spoken { display: none !important; }
+body.audio-mode #voiceChip { visibility: hidden; }
+body.audio-mode .chapnav { display: none; }
+.ab-card { display: flex; gap: 20px; align-items: center; margin: .4rem 0 1.4rem; font-family: var(--font-ui); }
+.chapter .ab-card p { text-indent: 0; margin: 0; }
+.ab-title { hyphens: manual; -webkit-hyphens: manual; text-wrap: balance; }
+body.audio-mode .controls .ibtn .ico { width: 30px; height: 30px; stroke-width: 1.5; }
+.ab-card .cover { width: 112px; height: 160px; border-radius: 10px; flex: none; box-shadow: var(--shadow); object-fit: cover; font-size: 2.6rem; }
+.ab-info { display: grid; gap: 6px; min-width: 0; }
+.ab-title { margin: 0; font-family: var(--font-read); font-size: 1.45rem; line-height: 1.25; font-weight: 600; letter-spacing: -.005em; }
+.ab-author { margin: 0; color: var(--ink-3); font-size: .9rem; }
+.ab-now { margin: 4px 0 0; font-variant-numeric: tabular-nums; color: var(--accent); font-weight: 600; font-size: 1.05rem; }
+.ab-tracks { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; font-family: var(--font-ui); }
+.ab-track { width: 100%; display: grid; grid-template-columns: 2.2em 1fr auto; gap: 10px; align-items: baseline; text-align: left; padding: 11px 12px; border-radius: 10px; font-size: .95rem; }
+.ab-track:hover { background: var(--surface-2); }
+.ab-track .ab-n { color: var(--ink-3); font-variant-numeric: tabular-nums; text-align: right; font-size: .84rem; }
+.ab-track .ab-d { color: var(--ink-3); font-size: .82rem; font-variant-numeric: tabular-nums; }
+.ab-track.current { background: var(--accent-wash); }
+.ab-track.current .ab-tt { font-weight: 600; }
+.ab-track.current .ab-n { color: var(--accent); font-weight: 700; }
+@media (max-width: 520px) {
+  .ab-card { gap: 14px; }
+  .ab-card .cover { width: 92px; height: 132px; }
+  .ab-title { font-size: 1.2rem; }
+}
+
+/* ── Tartalom ablak: lapok, könyvjelzők, keresés ── */
+.toc-tabs { margin-bottom: 14px; }
+.toc-tabs.two { grid-template-columns: repeat(2, 1fr); }
+.seg button[aria-selected="true"] { background: var(--surface); color: var(--ink); box-shadow: var(--shadow-sm); }
+#marksCount { color: var(--ink-3); font-variant-numeric: tabular-nums; }
+#tab-marks .btn { width: 100%; margin-bottom: 8px; }
+.mark-list, .res-list { list-style: none; margin: 0 -8px; padding: 0; display: grid; gap: 2px; }
+.mark-row { display: flex; align-items: center; gap: 4px; border-radius: 10px; }
+.mark-row:hover { background: var(--surface-2); }
+.mark-go, .res-go { flex: 1; min-width: 0; text-align: left; padding: 10px 12px; border-radius: 10px; display: grid; gap: 3px; width: 100%; }
+.res-go:hover { background: var(--surface-2); }
+.mark-text, .res-text { font-family: var(--font-read); font-size: .95rem; line-height: 1.45; overflow-wrap: anywhere; }
+.mark-where, .res-where { font-size: .76rem; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.res-text mark { background: var(--accent-wash); color: var(--ink); font-weight: 600; border-radius: 3px; padding: 0 2px; }
+.search-in { width: 100%; padding: 11px 14px; border-radius: 11px; border: 1px solid var(--rule); background: var(--paper); color: var(--ink); font: inherit; margin-bottom: 8px; }
+.search-in:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+.toc-tabs button { white-space: nowrap; font-size: .82rem; padding: 8px 2px; }
+
+.audio-only { display: none; }
+body.audio-mode .audio-only { display: block; margin-top: 0; }

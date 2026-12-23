@@ -86,8 +86,26 @@
     <button type="button" class="x" data-close aria-label="Bezárás"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
   </div>
   <div class="sheet-body">
-    <div class="toc-meta"><span class="toc-book" id="tocBook"></span><span class="toc-sub" id="tocSub"></span></div>
-    <ol class="toc" id="tocList"></ol>
+    <div class="seg seg3 toc-tabs" id="tocTabs" role="tablist" aria-label="Tartalom, könyvjelzők, keresés">
+      <button type="button" role="tab" data-tab="toc" aria-selected="true">Fejezetek</button>
+      <button type="button" role="tab" data-tab="marks" aria-selected="false">Könyvjelzők <span id="marksCount"></span></button>
+      <button type="button" role="tab" data-tab="search" aria-selected="false">Keresés</button>
+    </div>
+    <div id="tab-toc" role="tabpanel">
+      <div class="toc-meta"><span class="toc-book" id="tocBook"></span><span class="toc-sub" id="tocSub"></span></div>
+      <ol class="toc" id="tocList"></ol>
+    </div>
+    <div id="tab-marks" role="tabpanel" hidden>
+      <button type="button" class="btn" id="addMark">Könyvjelző a jelenlegi helyre</button>
+      <p class="hint" id="marksEmpty">Még nincs könyvjelződ. A „b” billentyű is elmenti az aktuális helyet.</p>
+      <ul class="mark-list" id="markList"></ul>
+    </div>
+    <div id="tab-search" role="tabpanel" hidden>
+      <input type="search" id="searchInput" class="search-in" placeholder="Keresés a könyvben…" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Keresés a könyvben">
+      <label class="check" for="searchAcc"><input type="checkbox" id="searchAcc"> Az ékezetek számítanak</label>
+      <p class="hint" id="searchInfo"></p>
+      <ul class="res-list" id="searchList"></ul>
+    </div>
   </div>
 </dialog>
 
@@ -98,8 +116,8 @@
   </div>
   <div class="sheet-body">
     <div class="open-zone">
-      <button type="button" class="btn" id="openBtn">EPUB-fájl megnyitása</button>
-      <p class="hint">Vagy húzd rá a fájlt az oldalra. A könyvek csak ebben a böngészőben maradnak, nem töltődnek fel sehová. DRM-védett könyvet nem tudok megnyitni.</p>
+      <button type="button" class="btn" id="openBtn">Könyv vagy hangoskönyv megnyitása</button>
+      <p class="hint">EPUB-könyvet vagy MP3-at (M4A, M4B, OGG, WAV is jó) választhatsz, akár többet is egyszerre: több hangfájl egy hangoskönyv fejezetei lesznek. Vagy húzd rá a fájlokat az oldalra. Minden csak ebben a böngészőben marad, nem töltődik fel sehová. DRM-védett könyvet nem tudok megnyitni.</p>
     </div>
     <div class="install-zone" id="installZone" hidden>
       <button type="button" class="btn ghost" id="installBtn">Mesélő telepítése erre az eszközre</button>
@@ -122,6 +140,7 @@
     <button type="button" class="x" data-close aria-label="Bezárás"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
   </div>
   <div class="sheet-body">
+    <p class="hint audio-only">Hangoskönyvnél a felvétel saját hangja szól. Itt a tempó a lejátszás sebességét állítja; a többi hangbeállítás az EPUB-ok felolvasására vonatkozik.</p>
     <div class="field">
       <label for="voiceSel">Hang</label>
       <select id="voiceSel"></select>
@@ -132,6 +151,16 @@
     <div class="field">
       <div class="label-row"><label for="rateRange">Tempó</label><output id="rateOut" for="rateRange">1,0×</output></div>
       <input type="range" id="rateRange" min="0.6" max="1.8" step="0.05" value="1">
+    </div>
+    <div class="field" id="qualityField" hidden>
+      <span class="label" id="qualityLabel">Hangminőség (új hangoknál)</span>
+      <div class="seg seg4" id="qualitySeg" role="radiogroup" aria-labelledby="qualityLabel">
+        <button type="button" role="radio" data-q="auto" aria-checked="true">Automatikus</button>
+        <button type="button" role="radio" data-q="2" aria-checked="false">Gyors</button>
+        <button type="button" role="radio" data-q="3" aria-checked="false">Jó</button>
+        <button type="button" role="radio" data-q="5" aria-checked="false">Legszebb</button>
+      </div>
+      <p class="hint">Az Automatikus a készülék sebességéhez igazodik: ha a hang lassabban készül, mint ahogy szól, kevesebb számítási lépést használ. A Legszebb lassabb telefonon megakadhat.</p>
     </div>
     <div class="field" id="pitchField">
       <div class="label-row"><label for="pitchRange">Hangmagasság</label><output id="pitchOut" for="pitchRange">1,00</output></div>
@@ -171,7 +200,7 @@
       <div><kbd>Szóköz</kbd> lejátszás vagy szünet</div>
       <div><kbd>←</kbd><kbd>→</kbd> előző vagy következő mondat</div>
     </div>
-    <p class="hint credits">Imre hangja: Piper hangmodell (Open Home Foundation, CC0 hangfelvételek alapján). Kiejtés: espeak-ng (GPL-3.0). Futtatás: ONNX Runtime Web (MIT).</p>
+    <p class="hint credits">Imre hangja: Piper hangmodell (Open Home Foundation, CC0 hangfelvételek alapján). Kiejtés: espeak-ng (GPL-3.0). Új hangok: Supertonic 3 (Supertone Inc., BigScience Open RAIL-M licenc, <a href="tts/st/NOTICE.txt" target="_blank" rel="noopener">licenc és használati korlátozások</a>); ezek mesterséges, gépi hangok, nem valódi emberek hangját adják vissza. Futtatás: ONNX Runtime Web (MIT).</p>
   </div>
 </dialog>
 
@@ -182,7 +211,7 @@
   </div>
 </div>
 <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
-<input type="file" id="fileInput" accept=".epub,application/epub+zip" hidden>
+<input type="file" id="fileInput" accept=".epub,application/epub+zip,.mp3,.m4a,.m4b,.aac,.ogg,.oga,.opus,.wav,.flac,audio/*" multiple hidden>
 
 <script>
 /*@@TTS@@*/

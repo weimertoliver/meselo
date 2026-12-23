@@ -23,8 +23,12 @@
       if (!this._db) {
         this._db = new Promise((resolve, reject) => {
           try {
-            const r = indexedDB.open('meselo', 1);
-            r.onupgradeneeded = () => r.result.createObjectStore('books', { keyPath: 'id' });
+            const r = indexedDB.open('meselo', 2);
+            r.onupgradeneeded = () => {
+              const db = r.result;
+              if (!db.objectStoreNames.contains('books')) db.createObjectStore('books', { keyPath: 'id' });
+              if (!db.objectStoreNames.contains('tracks')) db.createObjectStore('tracks'); // hangoskönyv-fejezetek: kulcs = „könyvazonosító#sorszám”
+            };
             r.onsuccess = () => resolve(r.result);
             r.onerror = () => reject(r.error);
             r.onblocked = () => reject(new Error('blocked'));
@@ -33,11 +37,11 @@
       }
       return this._db;
     },
-    async run(mode, fn) {
+    async run(mode, fn, store) {
       const db = await this.open();
       return new Promise((resolve, reject) => {
-        const tx = db.transaction('books', mode);
-        const req = fn(tx.objectStore('books'));
+        const tx = db.transaction(store || 'books', mode);
+        const req = fn(tx.objectStore(store || 'books'));
         tx.oncomplete = () => resolve(req ? req.result : undefined);
         tx.onerror = () => reject(tx.error);
         tx.onabort = () => reject(tx.error);
@@ -46,13 +50,19 @@
     async put(rec) { try { await this.run('readwrite', (s) => s.put(rec)); return true; } catch (e) { return false; } },
     async get(id) { try { return await this.run('readonly', (s) => s.get(id)); } catch (e) { return null; } },
     async all() { try { return (await this.run('readonly', (s) => s.getAll())) || []; } catch (e) { return []; } },
-    async del(id) { try { await this.run('readwrite', (s) => s.delete(id)); } catch (e) { /* */ } },
-    async clear() { try { await this.run('readwrite', (s) => s.clear()); } catch (e) { /* */ } },
+    async del(id) { try { await this.run('readwrite', (s) => s.delete(id)); } catch (e) { /* */ } await this.delTracks(id); },
+    async clear() {
+      try { await this.run('readwrite', (s) => s.clear()); } catch (e) { /* */ }
+      try { await this.run('readwrite', (s) => s.clear(), 'tracks'); } catch (e) { /* */ }
+    },
+    async putTrack(key, blob) { try { await this.run('readwrite', (s) => s.put(blob, key), 'tracks'); return true; } catch (e) { return false; } },
+    async getTrack(key) { try { return await this.run('readonly', (s) => s.get(key), 'tracks'); } catch (e) { return null; } },
+    async delTracks(id) { try { await this.run('readwrite', (s) => s.delete(IDBKeyRange.bound(`${id}#`, `${id}#\uffff`)), 'tracks'); } catch (e) { /* */ } },
   };
 
   // ── Állapot ───────────────────────────────────────────────────────────
   const NEURAL_ID = 'neural:imre';
-  const DEFAULTS = { v: 2, voice: NEURAL_ID, rate: 1, pitch: 1, pause: 'mid', font: 1, showSpoken: true, dict: '', cps: 15, allVoices: false, room: true };
+  const DEFAULTS = { v: 2, voice: NEURAL_ID, rate: 1, arate: 1, pitch: 1, pause: 'mid', font: 1, showSpoken: true, dict: '', cps: 15, allVoices: false, room: true, stQuality: 'auto' };
   const savedSettings = LS.get('meselo:settings', {});
   if ((savedSettings.v || 1) < 2) {
     // az első változat „automatikus” böngészőhangja helyett a beépített Imre hang az alapértelmezett
@@ -61,6 +71,7 @@
   }
   const S = {
     set: Object.assign({}, DEFAULTS, savedSettings),
+    mode: 'text', // 'text': EPUB felolvasása · 'audio': hangoskönyv (MP3) lejátszása
     book: null, ch: 0, segs: [], seg: 0,
     playing: false, token: 0, timer: 0, watchdog: 0, keep: 0, errors: 0,
     voice: null, huVoices: [], allVoices: [],
@@ -150,167 +161,7 @@
     } catch (e) { return item; }
   }
 
-  // ── Beépített neurális hang (Imre): a böngészőben fut, egy Web Workerben ──
-  const Neural = {
-    manifest: window.MESELO_TTS || null,
-    worker: null,
-    state: 'idle', // idle | loading | ready | failed
-    stage: 'download',
-    loaded: 0,
-    total: 0,
-    error: null,
-    readyPromise: null,
-    audio: null, // minden mondat ugyanazon a médiaelemen szól: így zárolt képernyővel is megy, és nem torzul
-    url: '',
-    cur: 0,
-    seq: 0,
-    unlocked: false,
-    nextId: 1,
-    jobs: new Map(),
-    cache: new Map(),
-    get available() {
-      return !!(this.manifest && typeof Worker === 'function' && typeof WebAssembly === 'object' && typeof Audio === 'function');
-    },
-    get totalMB() {
-      return this.manifest ? Math.round(this.manifest.files.reduce((n, f) => n + f.size, 0) / 1048576) : 0;
-    },
-    el() {
-      if (!this.audio) {
-        this.audio = new Audio();
-        this.audio.preload = 'auto';
-        this.audio.setAttribute('playsinline', '');
-      }
-      return this.audio;
-    },
-    // a kattintáson belül egy rövid csenddel engedélyezzük a lejátszást (a későbbi mondatokhoz már nem kell kattintás)
-    unlock() {
-      if (this.unlocked || this.cur) return;
-      const a = this.el();
-      try {
-        this.silent = this.silent || URL.createObjectURL(wavBlob(new Float32Array(2205), 22050, 0));
-        a.src = this.silent;
-        const p = a.play();
-        if (p && p.then) p.then(() => { this.unlocked = true; }, () => {});
-      } catch (e) { /* */ }
-    },
-    start() {
-      if (this.state === 'ready') return Promise.resolve();
-      if (this.state === 'failed') return Promise.reject(this.error);
-      if (this.readyPromise) return this.readyPromise;
-      this.state = 'loading';
-      this.stage = 'download';
-      renderEngine();
-      this.readyPromise = new Promise((resolve, reject) => {
-        const fail = (code, msg) => {
-          if (this.state === 'failed') return;
-          this.state = 'failed';
-          this.error = { code, message: msg };
-          this.readyPromise = null;
-          try { if (this.worker) this.worker.terminate(); } catch (e) { /* */ }
-          this.worker = null;
-          for (const j of this.jobs.values()) j.reject({ code });
-          this.jobs.clear();
-          this.cache.clear();
-          renderEngine();
-          reject(this.error);
-        };
-        let w;
-        try { w = new Worker(new URL('tts/' + (this.manifest.worker || 'worker.mjs'), document.baseURI), { type: 'module' }); }
-        catch (e) { fail('engine', String(e && e.message)); return; }
-        this.worker = w;
-        w.onerror = (ev) => { try { ev.preventDefault(); } catch (e) { /* */ } fail('engine', ev && ev.message); };
-        w.onmessageerror = () => fail('engine', 'messageerror');
-        w.onmessage = (ev) => {
-          const m = ev.data || {};
-          if (m.type === 'progress') { this.loaded = m.loaded; this.total = m.total; renderEngine(); }
-          else if (m.type === 'stage') { this.stage = m.stage; renderEngine(); }
-          else if (m.type === 'ready') { this.state = 'ready'; renderEngine(); resolve(); }
-          else if (m.type === 'fatal') fail(m.code || 'engine', m.message);
-          else if (m.type === 'audio' || m.type === 'error') {
-            const j = this.jobs.get(m.id);
-            if (!j) return;
-            this.jobs.delete(m.id);
-            if (m.type === 'error') { j.reject({ code: 'synth', message: m.message }); return; }
-            if (window.__meseloStats) window.__meseloStats.push({ ms: m.ms, sec: m.pcm.length / m.sampleRate });
-            j.resolve({ pcm: m.pcm, sampleRate: m.sampleRate, sec: m.pcm.length / m.sampleRate, ms: m.ms });
-          }
-        };
-        w.postMessage({ type: 'init', manifest: this.manifest });
-      });
-      return this.readyPromise;
-    },
-    key(text) { return `${S.set.rate}|${S.set.room ? 1 : 0}|${text}`; },
-    get(text) {
-      const key = this.key(text);
-      let p = this.cache.get(key);
-      if (p) { this.cache.delete(key); this.cache.set(key, p); return p; }
-      p = new Promise((resolve, reject) => {
-        const id = this.nextId++;
-        this.jobs.set(id, { resolve, reject, key });
-        this.worker.postMessage({ type: 'synth', id, text, lengthScale: 1 / clamp(S.set.rate, 0.5, 2) });
-      }).then((item) => (S.set.room ? withRoom(item) : item));
-      p.catch(() => { if (this.cache.get(key) === p) this.cache.delete(key); });
-      this.cache.set(key, p);
-      while (this.cache.size > 16) this.cache.delete(this.cache.keys().next().value);
-      return p;
-    },
-    flush(keepTexts) {
-      if (!this.worker) return;
-      const keepKeys = new Set((keepTexts || []).map((t) => this.key(t)));
-      const keepIds = [];
-      for (const [id, j] of this.jobs) {
-        if (keepKeys.has(j.key)) { keepIds.push(id); continue; }
-        this.jobs.delete(id);
-        if (this.cache.get(j.key)) this.cache.delete(j.key);
-        j.reject({ code: 'canceled' });
-      }
-      this.worker.postMessage({ type: 'flush', keep: keepIds });
-    },
-    clearCache() { this.flush([]); this.cache.clear(); },
-    // egy mondat a mögé tett szünettel együtt egy WAV-fájlként szól
-    play(item, trailMs, onend, onfail) {
-      this.stopSource();
-      const a = this.el();
-      const id = ++this.seq;
-      this.cur = id;
-      this.url = URL.createObjectURL(wavBlob(item.pcm, item.sampleRate, trailMs));
-      const done = (ok, err) => {
-        if (this.cur !== id) return;
-        this.cur = 0;
-        this.release();
-        if (ok) onend(); else if (onfail) onfail(err);
-      };
-      a.onended = () => done(true);
-      a.onerror = () => done(false, a.error);
-      a.src = this.url;
-      try {
-        const p = a.play();
-        if (p && p.catch) p.catch((e) => { if (!(e && e.name === 'AbortError')) done(false, e); });
-      } catch (e) { done(false, e); }
-    },
-    stopSource() {
-      this.cur = 0;
-      const a = this.audio;
-      if (a) { a.onended = null; a.onerror = null; try { a.pause(); } catch (e) { /* */ } }
-      this.release();
-    },
-    release() { if (this.url) { URL.revokeObjectURL(this.url); this.url = ''; } },
-    pauseNow() { if (this.audio) { try { this.audio.pause(); } catch (e) { /* */ } } },
-    resumeNow() {
-      if (!this.audio) return;
-      try { const p = this.audio.play(); if (p && p.catch) p.catch(() => {}); } catch (e) { /* */ }
-    },
-    async isCached() {
-      if (!this.manifest || typeof caches === 'undefined') return false;
-      try {
-        const c = await caches.open(this.manifest.cache);
-        const last = this.manifest.files[this.manifest.files.length - 1];
-        return !!(await c.match(new URL('tts/' + last.path, document.baseURI).href));
-      } catch (e) { return false; }
-    },
-  };
-  const useNeural = () => S.set.voice === NEURAL_ID && Neural.available && Neural.state !== 'failed';
-  const canPlay = () => useNeural() || canSpeak;
+/*@@ENGINES@@*/
 
   // ── Mintakönyv ────────────────────────────────────────────────────────
   function sampleBook() {
@@ -523,6 +374,7 @@
 
   let saveT = 0;
   function savePos() {
+    if (S.mode === 'audio') { AB.savePos(); return; }
     if (!S.book) return;
     const all = LS.get('meselo:pos', {});
     all[S.book.id] = { ch: S.ch, seg: S.seg, pct: curPos() / S.book.total, t: Date.now() };
@@ -593,6 +445,7 @@
 
   function showBook(book, opt) {
     const o = opt || {};
+    if (S.mode === 'audio') AB.close();
     stop();
     if (S.coverUrl) { URL.revokeObjectURL(S.coverUrl); S.coverUrl = null; }
     S.book = prepareBook(book);
@@ -613,7 +466,7 @@
   function cancelSpeech() {
     S.pausedAt = null;
     S.waiting = false;
-    Neural.stopSource();
+    Out.stopSource();
     try { if (synth && (synth.speaking || synth.pending || synth.paused)) synth.cancel(); } catch (e) { /* */ }
   }
 
@@ -632,6 +485,7 @@
 
   // zárolt képernyő és értesítési sáv: cím, lejátszás, szünet, léptetés
   function updateMediaSession() {
+    if (S.mode === 'audio') { AB.mediaSession(); return; }
     if (!('mediaSession' in navigator) || !S.book || typeof MediaMetadata !== 'function') return;
     const e = currentEntry(curPos());
     const title = e ? e.title : S.book.title;
@@ -649,7 +503,7 @@
   }
 
   async function wake(on) {
-    if (on && useNeural()) return;
+    if (on && (useNeural() || S.mode === 'audio')) return;
     try {
       if (on && !S.wl && navigator.wakeLock) {
         S.wl = await navigator.wakeLock.request('screen');
@@ -661,15 +515,16 @@
   }
 
   function play() {
+    if (S.mode === 'audio') { AB.play(); return; }
     if (!canPlay()) { toast('Ez a böngésző nem tud felolvasni. Próbáld meg Microsoft Edge-ben vagy Chrome-ban.', 'error'); return; }
     if (S.playing || !S.segs.length) return;
-    if (useNeural()) Neural.unlock(); // a hangot a kattintáson belül kell engedélyezni (iPhone)
+    if (useNeural()) Out.unlock(); // a hangot a kattintáson belül kell engedélyezni (iPhone)
     const p = S.pausedAt;
-    if (p && p.token === S.token && p.ch === S.ch && p.seg === S.seg && Neural.cur) {
+    if (p && p.token === S.token && p.ch === S.ch && p.seg === S.seg && Out.cur) {
       // a beépített hang ott folytatja, ahol megállt, a mondat közepén is
       S.pausedAt = null;
       S.playing = true;
-      Neural.resumeNow();
+      Out.resumeNow();
       setPlayUi();
       return;
     }
@@ -681,6 +536,7 @@
     speakCurrent();
   }
   function stop() {
+    if (S.mode === 'audio') { AB.pause(); return; }
     S.playing = false;
     S.token++;
     clearTimers();
@@ -689,10 +545,11 @@
     wake(false);
   }
   function pause() {
-    if (S.playing && Neural.cur && useNeural()) {
+    if (S.mode === 'audio') { AB.pause(); return; }
+    if (S.playing && Out.cur && useNeural()) {
       S.playing = false;
       S.pausedAt = { token: S.token, ch: S.ch, seg: S.seg };
-      Neural.pauseNow();
+      Out.pauseNow();
       setPlayUi();
       wake(false);
       savePos();
@@ -849,7 +706,7 @@
     S.errors = 0;
     setPlayUi();
     if (!S.playing) return;
-    Neural.play(item, Math.max(0, pauseMs(sg.pause) - (item.tail || 0) * 1000), () => {
+    Out.play(item, Math.max(0, pauseMs(sg.pause) - (item.tail || 0) * 1000), () => {
       if (my !== S.token) return;
       learnFrom(sg.text.length, item.sec * S.set.rate);
       finished(sg, my, 0);
@@ -863,9 +720,10 @@
 
   function neuralFailed() {
     const code = Neural.error && Neural.error.code;
+    const who = Neural.id === 'imre' ? 'Imre hangját' : 'az új hangot (Supertonic)';
     const why = code === 'net'
-      ? 'Nem sikerült letölteni Imre hangját. Ellenőrizd az internetkapcsolatot, és próbáld újra.'
-      : 'Imre hangja ebben a böngészőben nem tud elindulni.';
+      ? `Nem sikerült letölteni ${who}. Ellenőrizd az internetkapcsolatot, és próbáld újra.`
+      : `${Neural.id === 'imre' ? 'Imre hangja' : 'Az új hang (Supertonic)'} ebben a böngészőben nem tud elindulni.`;
     renderVoices();
     if (canSpeak && S.playing) {
       toast(`${why} Addig a böngésző saját hangjával olvasok.`, 'error', 8000);
@@ -912,7 +770,7 @@
       S.playing = true;
       setPlayUi();
       wake(true);
-      if (useNeural()) { Neural.unlock(); speakCurrent(); return; }
+      if (useNeural()) { Out.unlock(); speakCurrent(); return; }
       // iOS-en az első felolvasásnak a kattintáson belül kell indulnia; különben hagyunk időt a leállításnak
       if (busy) S.timer = setTimeout(() => { if (S.playing) speakCurrent(); }, 140);
       else speakCurrent();
@@ -920,6 +778,7 @@
   }
 
   function step(d) {
+    if (S.mode === 'audio') { AB.skip(d > 0 ? SKIP_FWD : -SKIP_BACK); return; }
     let k = S.seg + d;
     while (S.segs[k] && S.segs[k].kind === 'sep') k += d;
     if (k >= 0 && k < S.segs.length) { jumpTo(k); return; }
@@ -938,6 +797,7 @@
   }
 
   function seekTo(frac) {
+    if (S.mode === 'audio') { AB.seekFrac(frac); return; }
     const b = S.book;
     const target = clamp(frac, 0, 1) * b.total;
     let ch = b.chapters.findIndex((c) => target < c.start + c.chars);
@@ -985,13 +845,24 @@
     const sel = $('#voiceSel');
     const pool = S.set.allVoices ? S.huVoices.concat(S.allVoices.filter((v) => !isHuVoice(v))) : S.huVoices;
     sel.textContent = '';
-    if (Neural.available) {
+    if (ENGINES.imre.available) {
       const g = document.createElement('optgroup');
       g.label = 'Beépített hang';
       const o = document.createElement('option');
       o.value = NEURAL_ID;
-      o.textContent = Neural.state === 'failed' ? 'Imre · ebben a böngészőben nem indult el' : 'Imre · természetes, minden böngészőben';
+      o.textContent = ENGINES.imre.state === 'failed' ? 'Imre · ebben a böngészőben nem indult el' : 'Imre · természetes, gyors';
       g.appendChild(o);
+      sel.appendChild(g);
+    }
+    if (ENGINES.st.available) {
+      const g = document.createElement('optgroup');
+      g.label = `Új hangok (Supertonic 3 · szebb, ${ENGINES.st.totalMB} MB letöltés)`;
+      ST_VOICES.forEach((name, i) => {
+        const o = document.createElement('option');
+        o.value = `neural:st${i}`;
+        o.textContent = `${name} · újgenerációs hang`;
+        g.appendChild(o);
+      });
       sel.appendChild(g);
     }
     const g2 = document.createElement('optgroup');
@@ -1010,44 +881,55 @@
       g2.appendChild(o);
     });
     sel.appendChild(g2);
-    if (S.set.voice === NEURAL_ID && Neural.available) sel.value = NEURAL_ID;
+    if (isNeuralId(S.set.voice) && engineFor(S.set.voice).available) sel.value = S.set.voice;
     else sel.value = S.set.voice && pool.some((v) => (v.voiceURI || v.name) === S.set.voice) ? S.set.voice : '';
-    sel.disabled = !canSpeak && !Neural.available;
+    sel.disabled = !canSpeak && !ENGINES.imre.available && !ENGINES.st.available;
     renderEngine();
   }
 
   const mb = (b) => huNum(b / 1048576, 0, 0);
   function loadingText() {
-    if (Neural.stage === 'compile') return 'Imre hangjának előkészítése…';
+    const name = Neural.id === 'imre' ? 'Imre hangjának' : 'Az új hangnak (Supertonic 3)';
+    if (Neural.stage === 'compile') return `${name} előkészítése…`;
     const pct = Neural.total ? Math.floor((Neural.loaded / Neural.total) * 100) : 0;
-    return `Imre hangjának letöltése: ${pct}% (${mb(Neural.loaded)} / ${mb(Neural.total || Neural.totalMB * 1048576)} MB). Csak az első alkalommal kell.`;
+    return `${name} letöltése: ${pct}% (${mb(Neural.loaded)} / ${mb(Neural.total || Neural.totalMB * 1048576)} MB). Csak az első alkalommal kell.`;
   }
 
   // a hangválasztó kis címkéje a lejátszóban és a súgó a beállításokban
   function renderEngine() {
+    renderEngineInner();
+    if (S.mode === 'audio') { $('#voiceChipText').textContent = 'MP3'; $('#voiceChip').classList.remove('warn'); }
+  }
+  function renderEngineInner() {
     const chip = $('#voiceChip');
     const chipText = $('#voiceChipText');
     const hint = $('#voiceHint');
     hint.classList.remove('warn');
     chip.classList.remove('warn');
     $('#pitchField').hidden = useNeural();
-    $('#roomFxRow').hidden = !useNeural();
+    $('#roomFxRow').hidden = !(useNeural() && Neural.id === 'imre');
+    $('#qualityField').hidden = !(useNeural() && Neural.id === 'st');
     showSpoken();
     setPlayUi();
-    if (S.set.voice === NEURAL_ID && Neural.available) {
+    if (isNeuralId(S.set.voice) && Neural.available) {
+      const short = Neural.id === 'imre' ? 'Imre' : stName(S.set.voice);
       if (Neural.state !== 'failed') {
         const pct = Neural.total ? Math.floor((Neural.loaded / Neural.total) * 100) : 0;
-        chipText.textContent = Neural.state !== 'loading' ? 'Imre' : Neural.stage === 'compile' ? 'Imre · indul' : `Imre · ${pct}%`;
-        chip.title = 'Hang: Imre (beépített)';
-        hint.textContent = Neural.state === 'loading' ? loadingText()
-          : `Beépített, természetes hang. A böngésződben fut, ezért minden böngészőben és telefonon ugyanígy szól. Első használatkor kb. ${Neural.totalMB} MB-ot tölt le, utána internet nélkül is működik.`;
+        chipText.textContent = Neural.state !== 'loading' ? short : Neural.stage === 'compile' ? `${short} · indul` : `${short} · ${pct}%`;
+        chip.title = Neural.id === 'imre' ? 'Hang: Imre (beépített)' : `Hang: ${short} (Supertonic)`;
+        const note = Neural.id === 'st' ? ' Gépi hang: mesterséges, nem valódi ember hangja.' : '';
+        hint.textContent = (Neural.state === 'loading' ? loadingText()
+          : Neural.id === 'imre'
+            ? `Beépített, természetes hang. A böngésződben fut, ezért minden böngészőben és telefonon ugyanígy szól. Első használatkor kb. ${Neural.totalMB} MB-ot tölt le, utána internet nélkül is működik.`
+            : `Újgenerációs, szebb hang (Supertonic 3, ${short}). A böngésződben fut, első használatkor kb. ${Neural.totalMB} MB-ot tölt le, utána internet nélkül is működik. Lassabb telefonon a hang minőségét a Hangminőség beállítás igazítja.`) + note;
         return;
       }
       hint.classList.add('warn');
       chip.classList.add('warn');
+      const nm = Neural.id === 'imre' ? 'Imre hangját' : 'az új hangot';
       const why = Neural.error && Neural.error.code === 'net'
-        ? 'Nem sikerült letölteni Imre hangját (nincs internet?). Az oldal újratöltésével újra megpróbálom.'
-        : 'Imre hangja ebben a böngészőben nem tud elindulni. Egy friss Chrome, Edge, Firefox vagy Safari kell hozzá.';
+        ? `Nem sikerült letölteni ${nm} (nincs internet?). Az oldal újratöltésével újra megpróbálom.`
+        : `${Neural.id === 'imre' ? 'Imre hangja' : 'Az új hang'} ebben a böngészőben nem tud elindulni. Egy friss Chrome, Edge, Firefox vagy Safari kell hozzá.`;
       hint.textContent = `${why} Addig a böngésző saját hangjával olvasok.`;
       chipText.textContent = S.voice ? voiceInfo(S.voice).name : 'Nincs hang';
       return;
@@ -1115,11 +997,14 @@
   const RATES = [0.8, 0.9, 1, 1.1, 1.25, 1.4, 1.6];
   const fmtRate = (r) => `${huNum(r, 1, 2)}×`;
   function renderRate() {
-    $('#rateBtn').textContent = fmtRate(S.set.rate);
-    $('#rateRange').value = String(S.set.rate);
-    $('#rateOut').textContent = fmtRate(S.set.rate);
+    const r = S.mode === 'audio' ? S.set.arate : S.set.rate;
+    $('#rateRange').max = S.mode === 'audio' ? '2.5' : '1.8';
+    $('#rateBtn').textContent = fmtRate(r);
+    $('#rateRange').value = String(r);
+    $('#rateOut').textContent = fmtRate(r);
   }
   function setRate(r, restart) {
+    if (S.mode === 'audio') { AB.setRate(r); return; }
     S.set.rate = Math.round(clamp(r, 0.5, 2) * 100) / 100;
     saveSettings();
     renderRate();
@@ -1132,6 +1017,7 @@
     $('#pitchRange').value = String(S.set.pitch);
     $('#pitchOut').textContent = huNum(S.set.pitch, 2, 2);
     $$('#pauseSeg button').forEach((b) => b.setAttribute('aria-checked', String(b.dataset.pause === S.set.pause)));
+    $$('#qualitySeg button').forEach((b) => b.setAttribute('aria-checked', String(String(S.set.stQuality || 'auto') === b.dataset.q)));
     document.documentElement.style.setProperty('--read-scale', String(S.set.font));
     $('#fontOut').textContent = `${Math.round(S.set.font * 100)}%`;
     $('#showSpoken').checked = !!S.set.showSpoken;
@@ -1160,12 +1046,12 @@
     cancelSpeech();
     if (useNeural()) {
       const my = S.token;
-      Neural.unlock();
+      Out.unlock();
       const btn = $('#tryBtn');
       btn.disabled = true;
       Neural.start()
         .then(() => Neural.get(text))
-        .then((item) => { if (my === S.token) Neural.play(item, 0, () => {}); })
+        .then((item) => { if (my === S.token) Out.play(item, 0, () => {}); })
         .catch(() => { if (Neural.state === 'failed') neuralFailed(); })
         .finally(() => { btn.disabled = false; });
       return;
@@ -1208,27 +1094,49 @@
     } catch (e) { return null; }
   }
 
+  // a legrégebben megnyitott könyveket töröljük: 40 EPUB-ot és 12 hangoskönyvet tartunk meg
   async function trimLibrary(keepId) {
     const all = (await DB.all()).sort((a, b) => (b.opened || 0) - (a.opened || 0));
-    for (const r of all.slice(8)) if (r.id !== keepId) await DB.del(r.id);
+    for (const r of all.filter((x) => x.kind !== 'audio').slice(40)) if (r.id !== keepId) await DB.del(r.id);
+    for (const r of all.filter((x) => x.kind === 'audio').slice(12)) if (r.id !== keepId) await DB.del(r.id);
   }
 
-  async function openFile(file) {
+  // Egy vagy több fájl: EPUB-ok (az első megnyílik, a többi a könyvtárba kerül) vagy hangfájlok (egy hangoskönyv fejezetei)
+  async function openFiles(list) {
+    const files = [...(list || [])].filter(Boolean);
+    if (!files.length) return;
+    const epubs = files.filter(isEpubFile);
+    const audios = files.filter((f) => !isEpubFile(f) && isAudioFile(f));
+    if (!epubs.length && !audios.length) {
+      toast('Ezt a fájlt nem tudom megnyitni. EPUB-könyvet vagy hangfájlt (MP3, M4A, M4B, OGG, WAV) választhatsz.', 'error', 6000);
+      return;
+    }
+    // csak hangfájlok: hangoskönyv; EPUB mellett érkező hangfájlokat is feldolgozzuk, de az EPUB nyílik meg
+    if (audios.length) {
+      try { await importAudio(audios, { open: !epubs.length }); }
+      catch (err) { toast('A hangfájlokat nem sikerült feldolgozni.', 'error', 8000); }
+    }
+    for (let i = 0; i < epubs.length; i++) await openFile(epubs[i], { store: i > 0 });
+  }
+
+  async function openFile(file, opt) {
     if (!file) return;
-    if (!/\.epub$/i.test(file.name) && file.type !== 'application/epub+zip') {
+    const store = !!(opt && opt.store); // a többi, egyszerre kijelölt könyv: csak a könyvtárba mentjük
+    if (!isEpubFile(file)) {
       toast('Ez nem EPUB-fájl. Csak .epub kiterjesztésű könyvet tudok megnyitni.', 'error');
       return;
     }
-    toast(`Megnyitom: ${file.name}`, 'busy', 60000);
+    if (!store) toast(`Megnyitom: ${file.name}`, 'busy', 60000);
     try {
       const buf = await file.arrayBuffer();
       const book = await window.Epub.open(buf, { fileName: file.name });
       const thumb = await makeThumb(book.cover);
       await DB.put({
         id: book.id, title: book.title, author: book.author, name: file.name, size: file.size,
-        file: new Blob([buf], { type: 'application/epub+zip' }), thumb, added: Date.now(), opened: Date.now(),
+        file: new Blob([buf], { type: 'application/epub+zip' }), thumb, added: Date.now(), opened: store ? 0 : Date.now(),
       });
       trimLibrary(book.id);
+      if (store) { toast(`A könyvtárba került: ${book.title}`); return; }
       showBook(book);
       closeDlg($('#libDlg'));
       const lang = (book.lang || '').toLowerCase();
@@ -1244,6 +1152,13 @@
     const o = opt || {};
     if (id === 'sample') { showBook(sampleBook()); closeDlg($('#libDlg')); return true; }
     const rec = await DB.get(id);
+    if (rec && rec.kind === 'audio') {
+      rec.opened = Date.now();
+      DB.put(rec);
+      await AB.open(rec, null);
+      closeDlg($('#libDlg'));
+      return true;
+    }
     if (!rec || !rec.file) {
       if (!o.silent) toast('Ezt a könyvet már nem találom ebben a böngészőben. Nyisd meg újra a fájlt.', 'error');
       return false;
@@ -1281,11 +1196,11 @@
     const recs = (await DB.all()).sort((a, b) => (b.opened || 0) - (a.opened || 0));
     const pos = LS.get('meselo:pos', {});
     list.textContent = '';
-    const items = recs.map((r) => ({ id: r.id, title: r.title, author: r.author, thumb: r.thumb }));
+    const items = recs.map((r) => ({ id: r.id, title: r.title, author: r.author, thumb: r.thumb, audio: r.kind === 'audio', dur: r.dur }));
     items.push({ id: 'sample', title: 'Ismerkedés a Mesélővel', author: 'Beépített mintakönyv', thumb: null, sample: true });
     items.forEach((it) => {
       const li = document.createElement('li');
-      li.className = 'book-row' + (S.book && S.book.id === it.id ? ' current' : '');
+      li.className = 'book-row' + ((S.mode === 'audio' ? AB.rec && AB.rec.id === it.id : S.book && S.book.id === it.id) ? ' current' : '');
       const open = document.createElement('button');
       open.type = 'button';
       open.className = 'book-open';
@@ -1297,8 +1212,9 @@
       const m = document.createElement('span');
       m.className = 'bk-meta';
       const p = pos[it.id];
-      const state = S.book && S.book.id === it.id ? 'most olvasod' : p ? `${Math.round((p.pct || 0) * 100)}%-nál tartasz` : 'még nem kezdted el';
-      m.textContent = [it.author, state].filter(Boolean).join(' · ');
+      const isCur = S.mode === 'audio' ? !!(AB.rec && AB.rec.id === it.id) : !!(S.book && S.book.id === it.id);
+      const state = isCur ? (it.audio ? 'most hallgatod' : 'most olvasod') : p ? `${Math.round((p.pct || 0) * 100)}%-nál tartasz` : 'még nem kezdted el';
+      m.textContent = [it.audio ? 'hangoskönyv' : '', it.audio && it.dur ? fmtDur(it.dur, true) : '', it.author, state].filter(Boolean).join(' · ');
       txt.append(t, m);
       open.append(coverEl(it.thumb, it.title), txt);
       open.addEventListener('click', () => openStored(it.id));
@@ -1314,7 +1230,8 @@
           const all = LS.get('meselo:pos', {});
           delete all[it.id];
           LS.set('meselo:pos', all);
-          if (S.book && S.book.id === it.id) showBook(sampleBook());
+          Marks.del(it.id);
+          if (S.mode === 'audio' ? AB.rec && AB.rec.id === it.id : S.book && S.book.id === it.id) showBook(sampleBook());
           renderLibrary();
           toast(`Eltávolítottam: ${it.title}`);
         });
@@ -1324,6 +1241,10 @@
     });
     $('#clearBtn').hidden = !recs.length;
   }
+
+/*@@AUDIOBOOK@@*/
+
+/*@@NAVTOOLS@@*/
 
   // ── Párbeszédablakok, értesítések ─────────────────────────────────────
   function openDlg(sel) {
@@ -1353,8 +1274,9 @@
     $('#prevBtn').addEventListener('click', () => step(-1));
     $('#nextBtn').addEventListener('click', () => step(1));
     $('#rateBtn').addEventListener('click', () => {
-      const nx = RATES.find((x) => x > S.set.rate + 0.001) || RATES[0];
-      setRate(nx, true);
+      const list = S.mode === 'audio' ? ARATES : RATES;
+      const cur = S.mode === 'audio' ? S.set.arate : S.set.rate;
+      setRate(list.find((x) => x > cur + 0.001) || list[0], true);
     });
     $('#sleepBtn').addEventListener('click', cycleSleep);
     $('#voiceChip').addEventListener('click', () => openDlg('#setDlg'));
@@ -1370,11 +1292,8 @@
       jumpTo(Number(sp.dataset.k), true);
     });
 
-    $('#tocBtn').addEventListener('click', () => {
-      openDlg('#tocDlg');
-      const cur = S.book.toc.find((t) => t.el && t.el.classList.contains('current'));
-      if (cur) cur.el.scrollIntoView({ block: 'center' });
-    });
+    $('#tocBtn').addEventListener('click', () => openToc('toc'));
+    bindNavTools();
     $('#libBtn').addEventListener('click', () => { renderLibrary(); openDlg('#libDlg'); });
     $('#brandBtn').addEventListener('click', () => { renderLibrary(); openDlg('#libDlg'); });
     $('#setBtn').addEventListener('click', () => openDlg('#setDlg'));
@@ -1385,15 +1304,16 @@
 
     $('#openBtn').addEventListener('click', () => $('#fileInput').click());
     $('#fileInput').addEventListener('change', (e) => {
-      const f = e.target.files && e.target.files[0];
+      const files = [...(e.target.files || [])];
       e.target.value = '';
-      openFile(f);
+      openFiles(files);
     });
     $('#clearBtn').addEventListener('click', () => { $('#clearConfirm').hidden = false; $('#clearBtn').hidden = true; });
     $('#clearNo').addEventListener('click', () => { $('#clearConfirm').hidden = true; $('#clearBtn').hidden = false; });
     $('#clearYes').addEventListener('click', async () => {
       await DB.clear();
       LS.del('meselo:pos');
+      LS.del(MARKS_KEY);
       LS.del('meselo:last');
       $('#clearConfirm').hidden = true;
       if (!S.book.isSample) showBook(sampleBook());
@@ -1407,6 +1327,7 @@
       if (was) stop();
       S.set.voice = e.target.value;
       saveSettings();
+      selectEngine();
       loadVoices();
       if (useNeural()) Neural.start().catch(() => {});
       if (was) play();
@@ -1426,6 +1347,13 @@
       saveSettings();
       if (S.playing) jumpTo(S.seg);
     });
+    $$('#qualitySeg button').forEach((b) => b.addEventListener('click', () => {
+      S.set.stQuality = b.dataset.q === 'auto' ? 'auto' : Number(b.dataset.q);
+      saveSettings();
+      applySettingsUi();
+      Neural.clearCache(); // a már elkészült mondatok más minőséggel készültek
+      if (S.mode === 'text' && S.playing && useNeural()) jumpTo(S.seg);
+    }));
     $$('#pauseSeg button').forEach((b) => b.addEventListener('click', () => {
       S.set.pause = b.dataset.pause;
       saveSettings();
@@ -1460,7 +1388,7 @@
     const fracAt = (x) => { const r = seek.getBoundingClientRect(); return (x - r.left) / r.width; };
     seek.addEventListener('click', (e) => seekTo(fracAt(e.clientX)));
     seek.addEventListener('keydown', (e) => {
-      const pct = curPos() / S.book.total;
+      const pct = S.mode === 'audio' ? AB.pos() / AB.total : curPos() / S.book.total;
       if (e.key === 'ArrowRight' || e.key === 'ArrowUp') { e.preventDefault(); e.stopPropagation(); seekTo(pct + 0.01); }
       else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') { e.preventDefault(); e.stopPropagation(); seekTo(pct - 0.01); }
       else if (e.key === 'PageDown') { e.preventDefault(); e.stopPropagation(); seekTo(pct + 0.1); }
@@ -1507,8 +1435,7 @@
       e.preventDefault();
       depth = 0;
       $('#dropzone').hidden = true;
-      const files = [...e.dataTransfer.files];
-      openFile(files.find((x) => /\.epub$/i.test(x.name)) || files[0]);
+      openFiles([...e.dataTransfer.files]);
     });
 
     window.addEventListener('pagehide', savePos);
@@ -1530,10 +1457,11 @@
       set('play', () => play());
       set('pause', () => pause());
       set('stop', () => pause());
-      set('previoustrack', () => step(-1));
-      set('nexttrack', () => step(1));
+      set('previoustrack', () => (S.mode === 'audio' ? AB.prev() : step(-1)));
+      set('nexttrack', () => (S.mode === 'audio' ? AB.next() : step(1)));
       set('seekbackward', () => step(-1));
       set('seekforward', () => step(1));
+      set('seekto', (d) => { if (S.mode === 'audio' && AB.a && d && Number.isFinite(d.seekTime)) { AB.a.currentTime = d.seekTime; AB.updateUi(true); } });
     }
     if (!window.MESELO_SITE) return;
     if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
@@ -1549,8 +1477,10 @@
     // Windows: jobb klikk egy EPUB-on → Társítás… → Mesélő
     if ('launchQueue' in window) {
       window.launchQueue.setConsumer(async (params) => {
-        const h = params && params.files && params.files[0];
-        if (h) { try { openFile(await h.getFile()); } catch (e) { /* */ } }
+        const hs = (params && params.files) || [];
+        const got = [];
+        for (const h of hs) { try { got.push(await h.getFile()); } catch (e) { /* */ } }
+        if (got.length) openFiles(got);
       });
     }
   }
